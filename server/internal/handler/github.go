@@ -973,19 +973,19 @@ func openGitHubRepositoryHookClient(
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	tokenPayload := []byte(fmt.Sprintf(
-		`{"repository_ids":[%d],"permissions":{"metadata":"read","repository_hooks":"write"}}`,
-		repositoryID,
-	))
-	tokenBody := map[string]string{}
+		`{"repository_ids":[%d],"permissions":{"metadata":"read","repository_hooks":"write"}}`, repositoryID))
+	var tokenBody struct {
+		Token string `json:"token"`
+	}
 	if err := githubHookRequest(ctx, client, appJWT, "create installation token", http.MethodPost,
 		fmt.Sprintf("/app/installations/%d/access_tokens", installationID),
 		tokenPayload, http.StatusCreated, &tokenBody); err != nil {
 		return nil, err
 	}
-	if tokenBody["token"] == "" {
+	if tokenBody.Token == "" {
 		return nil, &githubHookError{Kind: githubHookPermanent, Operation: "create installation token"}
 	}
-	hookClient := &githubHookClient{httpClient: client, token: tokenBody["token"]}
+	hookClient := &githubHookClient{httpClient: client, token: tokenBody.Token}
 	var repository GitHubRepositoryResponse
 	if err := githubHookRequest(ctx, client, hookClient.token, "resolve repository", http.MethodGet,
 		repositoryPath, nil, http.StatusOK, &repository); err != nil {

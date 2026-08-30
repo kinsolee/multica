@@ -57,7 +57,7 @@ func TestGitHubHookClientContract(t *testing.T) {
 				!reflect.DeepEqual(body.Permissions, map[string]string{"metadata": "read", "repository_hooks": "write"}) {
 				t.Errorf("token scope = %+v", body)
 			}
-			writeJSON(w, http.StatusCreated, map[string]string{"token": "installation-secret"})
+			writeJSON(w, http.StatusCreated, json.RawMessage(`{"token":"installation-secret","permissions":{"metadata":"read"}}`))
 		case "/repos/acme/original":
 			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer installation-secret" {
 				t.Errorf("resolve request = %s headers %v", r.Method, r.Header)
