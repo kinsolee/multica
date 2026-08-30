@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -934,6 +935,155 @@ func revokeGitHubInstallationToken(client *http.Client, token string) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, githubAPIResponseLimit))
 }
 
+const githubHookPermissionDenied = "permission_denied"
+const githubHookPermanent = "permanent"
+const githubHookRetryable = "retryable"
+
+type githubHookError struct {
+	Kind, Operation string
+	StatusCode      int
+	cause           error
+}
+
+func (e *githubHookError) Error() string { return e.Operation + ":" + e.Kind }
+func (e *githubHookError) Unwrap() error { return e.cause }
+
+type githubRepositoryHook struct {
+	ID     int64             `json:"id"`
+	Active bool              `json:"active"`
+	Events []string          `json:"events"`
+	Config map[string]string `json:"config"`
+}
+type githubHookClient struct {
+	httpClient  *http.Client
+	token, path string
+	Repository  GitHubRepositoryResponse
+}
+
+func openGitHubRepositoryHookClient(
+	ctx context.Context, installationID, repositoryID int64, fullName string,
+) (*githubHookClient, error) {
+	repositoryPath, ok := githubRepositoryPath(fullName)
+	if installationID <= 0 || repositoryID <= 0 || !ok {
+		return nil, &githubHookError{Kind: githubHookPermanent, Operation: "resolve repository"}
+	}
+	appJWT, err := signGitHubAppJWT(time.Now())
+	if err != nil || appJWT == "" {
+		return nil, &githubHookError{Kind: githubHookPermanent, Operation: "sign app jwt", cause: err}
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	tokenPayload := []byte(fmt.Sprintf(
+		`{"repository_ids":[%d],"permissions":{"metadata":"read","repository_hooks":"write"}}`,
+		repositoryID,
+	))
+	tokenBody := map[string]string{}
+	if err := githubHookRequest(ctx, client, appJWT, "create installation token", http.MethodPost,
+		fmt.Sprintf("/app/installations/%d/access_tokens", installationID),
+		tokenPayload, http.StatusCreated, &tokenBody); err != nil {
+		return nil, err
+	}
+	if tokenBody["token"] == "" {
+		return nil, &githubHookError{Kind: githubHookPermanent, Operation: "create installation token"}
+	}
+	hookClient := &githubHookClient{httpClient: client, token: tokenBody["token"]}
+	var repository GitHubRepositoryResponse
+	if err := githubHookRequest(ctx, client, hookClient.token, "resolve repository", http.MethodGet,
+		repositoryPath, nil, http.StatusOK, &repository); err != nil {
+		hookClient.Close()
+		return nil, err
+	}
+	canonicalPath, ok := githubRepositoryPath(repository.FullName)
+	if repository.ID != repositoryID || !ok {
+		hookClient.Close()
+		return nil, &githubHookError{Kind: githubHookPermanent, Operation: "resolve repository"}
+	}
+	hookClient.path, hookClient.Repository = canonicalPath, repository
+	return hookClient, nil
+}
+func (c *githubHookClient) Close() { revokeGitHubInstallationToken(c.httpClient, c.token) }
+func (c *githubHookClient) List(ctx context.Context) ([]githubRepositoryHook, error) {
+	hooks := []githubRepositoryHook{}
+	err := githubHookRequest(ctx, c.httpClient, c.token, "list hooks", http.MethodGet,
+		c.path+"/hooks?per_page=100", nil, http.StatusOK, &hooks)
+	return hooks, err
+}
+func (c *githubHookClient) Create(ctx context.Context, desired githubRepositoryHook) (githubRepositoryHook, error) {
+	return c.write(ctx, http.MethodPost, 0, desired)
+}
+func (c *githubHookClient) Update(
+	ctx context.Context, hookID int64, desired githubRepositoryHook,
+) (githubRepositoryHook, error) {
+	if hookID <= 0 {
+		return githubRepositoryHook{}, &githubHookError{Kind: githubHookPermanent, Operation: "update hook"}
+	}
+	return c.write(ctx, http.MethodPatch, hookID, desired)
+}
+func (c *githubHookClient) write(
+	ctx context.Context, method string, hookID int64, desired githubRepositoryHook,
+) (githubRepositoryHook, error) {
+	operation, path, status := "update hook", fmt.Sprintf("%s/hooks/%d", c.path, hookID), http.StatusOK
+	payload := map[string]any{"config": desired.Config, "events": desired.Events, "active": desired.Active}
+	if method == http.MethodPost {
+		payload["name"], operation, path, status = "web", "create hook", c.path+"/hooks", http.StatusCreated
+	}
+	var hook githubRepositoryHook
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return hook, &githubHookError{Kind: githubHookPermanent, Operation: operation}
+	}
+	err = githubHookRequest(ctx, c.httpClient, c.token, operation, method, path, body, status, &hook)
+	return hook, err
+}
+func (c *githubHookClient) Delete(ctx context.Context, hookID int64) error {
+	if hookID <= 0 {
+		return &githubHookError{Kind: githubHookPermanent, Operation: "delete hook"}
+	}
+	return githubHookRequest(ctx, c.httpClient, c.token, "delete hook", http.MethodDelete,
+		fmt.Sprintf("%s/hooks/%d", c.path, hookID), nil, http.StatusNoContent, nil)
+}
+func githubRepositoryPath(fullName string) (string, bool) {
+	owner, name, ok := strings.Cut(strings.TrimSpace(fullName), "/")
+	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name),
+		ok && owner != "" && name != "" && !strings.Contains(name, "/")
+}
+func githubHookRequest(
+	ctx context.Context, client *http.Client, token, operation, method, path string,
+	payload []byte, expectedStatus int, out any,
+) error {
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(githubAPIBase, "/")+path, bytes.NewReader(payload))
+	if err != nil {
+		return &githubHookError{Kind: githubHookPermanent, Operation: operation}
+	}
+	setGitHubAPIHeaders(req, token)
+	if len(payload) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return &githubHookError{Kind: githubHookRetryable, Operation: operation, cause: err}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != expectedStatus {
+		kind := githubHookPermanent
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 ||
+			(resp.StatusCode == http.StatusForbidden &&
+				(resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")):
+			kind = githubHookRetryable
+		case resp.StatusCode == http.StatusForbidden:
+			kind = githubHookPermissionDenied
+		}
+		return &githubHookError{Kind: kind, Operation: operation, StatusCode: resp.StatusCode}
+	}
+	if out == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, githubAPIResponseLimit+1))
+	if err != nil || len(raw) > githubAPIResponseLimit || json.Unmarshal(raw, out) != nil {
+		return &githubHookError{Kind: githubHookRetryable, Operation: operation}
+	}
+	return nil
+}
 func (h *Handler) DeleteGitHubInstallation(w http.ResponseWriter, r *http.Request) {
 	workspaceID := chi.URLParam(r, "id")
 	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
