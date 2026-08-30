@@ -65,6 +65,16 @@ func newAutopilotGetTestCmd() *cobra.Command {
 	return cmd
 }
 
+func newAutopilotTriggerUpdateTestCmd(output string) *cobra.Command {
+	cmd := &cobra.Command{Use: "trigger-update"}
+	cmd.Flags().Bool("enabled", true, "")
+	cmd.Flags().String("cron", "", "")
+	cmd.Flags().String("timezone", "", "")
+	cmd.Flags().String("label", "", "")
+	cmd.Flags().String("output", output, "")
+	return cmd
+}
+
 func TestRunAutopilotGetRedactsWebhookCredentialsByDefault(t *testing.T) {
 	const (
 		autopilotID  = "11111111-1111-1111-1111-111111111111"
@@ -311,6 +321,101 @@ func TestRunAutopilotGetRejectsShowSecretsWithTableOutput(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--show-secrets requires --output json") {
 		t.Fatalf("error = %v, want output-mode guidance", err)
+	}
+}
+
+func TestRunAutopilotTriggerUpdateRedactsWebhookCredentialsByDefault(t *testing.T) {
+	const (
+		autopilotID  = "11111111-1111-1111-1111-111111111111"
+		triggerID    = "22222222-2222-2222-2222-222222222222"
+		webhookToken = "awt_super-secret-7890"
+		webhookPath  = "/api/webhooks/autopilots/" + webhookToken
+		webhookURL   = "https://hooks.example.com" + webhookPath
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/api/autopilots/"+autopilotID+"/triggers/"+triggerID {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode PATCH body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if len(body) != 1 || body["enabled"] != false {
+			t.Errorf("PATCH body = %#v, want only enabled=false", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                  triggerID,
+			"kind":                "webhook",
+			"enabled":             false,
+			"webhook_token":       webhookToken,
+			"webhook_path":        webhookPath,
+			"webhook_url":         webhookURL,
+			"has_signing_secret":  true,
+			"signing_secret_hint": "abcd",
+			"event_filters": []map[string]any{
+				{"event": "pull_request_review", "actions": []string{"submitted"}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	t.Setenv("MULTICA_SERVER_URL", srv.URL)
+	t.Setenv("MULTICA_WORKSPACE_ID", "ws-1")
+	t.Setenv("MULTICA_TOKEN", "mat_test-token")
+
+	for _, output := range []string{"json", "table"} {
+		t.Run(output, func(t *testing.T) {
+			cmd := newAutopilotTriggerUpdateTestCmd(output)
+			if err := cmd.Flags().Set("enabled", "false"); err != nil {
+				t.Fatalf("set enabled flag: %v", err)
+			}
+
+			out, err := captureStdout(t, func() error {
+				return runAutopilotTriggerUpdate(cmd, []string{autopilotID, triggerID})
+			})
+			if err != nil {
+				t.Fatalf("runAutopilotTriggerUpdate: %v", err)
+			}
+			for _, secret := range []string{webhookToken, webhookPath, webhookURL} {
+				if strings.Contains(out, secret) {
+					t.Fatalf("default %s output leaked webhook credential %q:\n%s", output, secret, out)
+				}
+			}
+
+			if output == "table" {
+				if !strings.Contains(out, triggerID) {
+					t.Fatalf("table output lost updated trigger id:\n%s", out)
+				}
+				return
+			}
+
+			var trigger map[string]any
+			if err := json.Unmarshal([]byte(out), &trigger); err != nil {
+				t.Fatalf("JSON output is not valid: %v\n%s", err, out)
+			}
+			for _, field := range []string{"webhook_token", "webhook_path", "webhook_url"} {
+				if trigger[field] != nil {
+					t.Errorf("%s = %#v, want null", field, trigger[field])
+				}
+			}
+			if trigger["has_webhook_token"] != true || trigger["webhook_token_hint"] != "7890" {
+				t.Errorf("redaction metadata = has:%#v hint:%#v", trigger["has_webhook_token"], trigger["webhook_token_hint"])
+			}
+			if trigger["enabled"] != false {
+				t.Errorf("enabled = %#v, want false", trigger["enabled"])
+			}
+			filters, ok := trigger["event_filters"].([]any)
+			if !ok || len(filters) != 1 {
+				t.Errorf("event_filters = %#v, want one preserved filter", trigger["event_filters"])
+			}
+			if trigger["signing_secret_hint"] != "abcd" {
+				t.Errorf("signing_secret_hint = %#v, want preserved safe metadata", trigger["signing_secret_hint"])
+			}
+		})
 	}
 }
 

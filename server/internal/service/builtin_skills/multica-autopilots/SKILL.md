@@ -49,7 +49,7 @@ multica autopilot trigger-rotate-url <autopilot-id> <trigger-id> --yes --output 
 
 Use `trigger` only when the user explicitly asks for a manual run. Use `trigger-rotate-url` only when rotating a webhook URL; the old URL stops being valid.
 
-`autopilot get` redacts `webhook_token`, `webhook_path`, and `webhook_url` by default while reporting whether a token exists and its non-sensitive hint. Only add `--show-secrets` when the user explicitly asks to retrieve the live webhook credential; the command warns on stderr. Do not paste webhook tokens or signing material into comments, logs, docs, or PRs.
+`autopilot get` redacts `webhook_token`, `webhook_path`, and `webhook_url` by default while reporting whether a token exists and its non-sensitive hint. `trigger-update` applies the same redaction to every output format because ordinary trigger edits never need the live credential. Only add `--show-secrets` to `autopilot get` when the user explicitly asks to retrieve the credential; the command warns on stderr. Do not paste webhook tokens or signing material into comments, logs, docs, or PRs.
 
 ## Debugging
 

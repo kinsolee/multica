@@ -297,30 +297,34 @@ func redactAutopilotWebhookCredentials(resp map[string]any) {
 		if !ok {
 			continue
 		}
-		_, hasTokenField := trigger["webhook_token"]
-		_, hasPathField := trigger["webhook_path"]
-		_, hasURLField := trigger["webhook_url"]
-		if !hasTokenField && !hasPathField && !hasURLField {
-			continue
-		}
-
-		token := strVal(trigger, "webhook_token")
-		hasToken, _ := trigger["has_webhook_token"].(bool)
-		hasToken = hasToken ||
-			strVal(trigger, "kind") == "webhook" ||
-			token != "" ||
-			strVal(trigger, "webhook_path") != "" ||
-			strVal(trigger, "webhook_url") != ""
-		trigger["has_webhook_token"] = hasToken
-		if hint := webhookTokenHint(token); hint != "" {
-			trigger["webhook_token_hint"] = hint
-		} else {
-			trigger["webhook_token_hint"] = nil
-		}
-		trigger["webhook_token"] = nil
-		trigger["webhook_path"] = nil
-		trigger["webhook_url"] = nil
+		redactAutopilotWebhookCredential(trigger)
 	}
+}
+
+func redactAutopilotWebhookCredential(trigger map[string]any) {
+	_, hasTokenField := trigger["webhook_token"]
+	_, hasPathField := trigger["webhook_path"]
+	_, hasURLField := trigger["webhook_url"]
+	if !hasTokenField && !hasPathField && !hasURLField {
+		return
+	}
+
+	token := strVal(trigger, "webhook_token")
+	hasToken, _ := trigger["has_webhook_token"].(bool)
+	hasToken = hasToken ||
+		strVal(trigger, "kind") == "webhook" ||
+		token != "" ||
+		strVal(trigger, "webhook_path") != "" ||
+		strVal(trigger, "webhook_url") != ""
+	trigger["has_webhook_token"] = hasToken
+	if hint := webhookTokenHint(token); hint != "" {
+		trigger["webhook_token_hint"] = hint
+	} else {
+		trigger["webhook_token_hint"] = nil
+	}
+	trigger["webhook_token"] = nil
+	trigger["webhook_path"] = nil
+	trigger["webhook_url"] = nil
 }
 
 // relativeTimestamp renders an RFC3339 timestamp as a short, fixed-width-ish
@@ -871,6 +875,10 @@ func runAutopilotTriggerUpdate(cmd *cobra.Command, args []string) error {
 	if err := client.PatchJSON(ctx, path, body, &result); err != nil {
 		return fmt.Errorf("update trigger: %w", err)
 	}
+	// Updating ordinary trigger fields never needs to disclose the existing
+	// webhook credential. Redact defensively even when an older server returns
+	// it in the mutation response.
+	redactAutopilotWebhookCredential(result)
 
 	output, _ := cmd.Flags().GetString("output")
 	if output == "json" {
